@@ -3,10 +3,18 @@
 # the CI "Bundle freshness" gate. This workflow rebuilds dist/ on Dependabot
 # PRs and pushes the result back to the PR branch.
 #
-# SECURITY: `pull_request_target` runs with base-repo secrets. This is safe
-# ONLY because (a) the job is hard-gated to actor == dependabot[bot], and
-# (b) `npm ci --ignore-scripts` blocks dependency lifecycle scripts. Do NOT
-# widen the actor gate or remove --ignore-scripts.
+# SECURITY: `pull_request_target` runs with base-repo secrets. GitHub blocks it
+# in public repos unless an Actions policy allows it; this repo has a
+# repository policy that allows it for this file only. It is safe here because:
+#   (a) both jobs run only for Dependabot PRs whose branch lives in this repo
+#       (actor == dependabot[bot] alone can be met by a PR from a fork);
+#   (b) the build job, which runs the bumped dependencies' code (esbuild via
+#       `npm run build`), has no secret and a read-only token, and
+#       `npm ci --ignore-scripts` blocks install lifecycle scripts;
+#   (c) the push job, which holds RELEASE_BOT_PAT, runs no dependency code: it
+#       copies the built dist/ in and pushes only if the branch is still at the
+#       commit that was built.
+# Do NOT widen the gate, remove --ignore-scripts, or run npm in the push job.
 name: Dependabot — rebuild dist
 
 on:
@@ -19,7 +27,29 @@ permissions:
 jobs:
   rebuild:
     name: Rebuild committed bundle
-    if: ${{ github.actor == 'dependabot[bot]' }}
+    if: ${{ github.actor == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+          cache: "npm"
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  push:
+    name: Push refreshed bundle
+    needs: rebuild
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -27,14 +57,20 @@ jobs:
           ref: ${{ github.event.pull_request.head.ref }}
           # RELEASE_BOT_PAT so the push retriggers CI (GITHUB_TOKEN pushes don't).
           token: ${{ secrets.RELEASE_BOT_PAT }}
-      - uses: actions/setup-node@v7
+      # Cleared first so a file the build no longer emits shows up as a deletion.
+      - run: rm -rf dist
+      - uses: actions/download-artifact@v8
         with:
-          node-version: "20"
-          cache: "npm"
-      - run: npm ci --ignore-scripts
-      - run: npm run build
+          name: dist
+          path: dist
       - name: Push refreshed dist/ if it changed
+        env:
+          BUILT_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          if [ "$(git rev-parse HEAD)" != "$BUILT_SHA" ]; then
+            echo "The branch moved past the commit that was built; its own run rebuilds it."
+            exit 0
+          fi
           if [ -z "$(git status --porcelain -- dist)" ]; then
             echo "dist/ already fresh — nothing to push"
             exit 0
