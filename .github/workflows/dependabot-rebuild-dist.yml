@@ -9,10 +9,11 @@
 #   (a) both jobs run only for Dependabot PRs whose branch lives in this repo
 #       (actor == dependabot[bot] alone can be met by a PR from a fork);
 #   (b) the build job, which runs the bumped dependencies' code (esbuild via
-#       `npm run build`), has no secret and a read-only token, and
+#       `npm run build`), gets no secret and only a read-only GITHUB_TOKEN, and
 #       `npm ci --ignore-scripts` blocks install lifecycle scripts;
-#   (c) the push job, which holds RELEASE_BOT_PAT, runs no dependency code: it
-#       copies the built dist/ in and pushes only if the branch is still at the
+#   (c) the push job, which holds RELEASE_BOT_PAT, runs no dependency code. It
+#       treats the downloaded dist/ as untrusted data that it only stages and
+#       pushes, never runs or parses, and only while the branch is still at the
 #       commit that was built.
 # Do NOT widen the gate, remove --ignore-scripts, or run npm in the push job.
 name: Dependabot — rebuild dist
@@ -68,7 +69,7 @@ jobs:
           BUILT_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$(git rev-parse HEAD)" != "$BUILT_SHA" ]; then
-            echo "The branch moved past the commit that was built; its own run rebuilds it."
+            echo "The branch moved after this run started; not pushing a bundle built from an older commit."
             exit 0
           fi
           if [ -z "$(git status --porcelain -- dist)" ]; then
